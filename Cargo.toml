@@ -1,9 +1,9 @@
 
 [package]
 name = "sd_jwt"
-version = "0.0.2"
+version = "0.1.0"
 edition = "2021"
-description = "An implementation of SD-JWT draft."
+description = "An implementation of SD-JWT"
 documentation = "https://docs.rs/sd_jwt"
 homepage = "https://github.com/kushaldas/sd_jwt"
 repository = "https://github.com/kushaldas/sd_jwt"
@@ -16,15 +16,15 @@ categories = ["authentication"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-josekit = "0.8.0"
+josekit = "0.10.3"
 serde_json = "1.0"
-rand = "0.8.5"
-rand_chacha = "0.3.1"
-base64-url = "1.4.13"
-sha2 = "0.10.2"
+rand = "0.9.2"
+rand_chacha = "0.9.0"
+base64-url = "3.0"
+sha2 = "0.10.9"
 thiserror = "1"
-constant_time_eq = "0.2"
-base64 = "0.13"
+constant_time_eq = "0.4"
+base64 = "0.22"
 
 [lib]
 doctest = false

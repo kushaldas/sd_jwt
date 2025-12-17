@@ -1,9 +1,49 @@
 //! # sd_jwt
 //!
-//! `sd_jwt` is an implementation of the [SD-JWT](https://www.ietf.org/archive/id/draft-fett-oauth-selective-disclosure-jwt-02.html) draft.
-//! Not ready for production yet.
+//! `sd_jwt` is a Rust implementation of [RFC 9901 - Selective Disclosure for JSON Web Tokens (SD-JWT)](https://datatracker.ietf.org/doc/rfc9901/).
+//!
+//! ## Overview
+//!
+//! SD-JWT allows an issuer to create a JWT where some claims can be selectively disclosed
+//! by the holder. This enables privacy-preserving use cases where only necessary information
+//! is revealed to verifiers.
+//!
+//! ## Example
+//!
+//! ```rust,ignore
+//! use sd_jwt::{issuer::issue_sd_jwt, holder::HolderSdJwt, verifier::verify_sd_jwt};
+//! use sd_jwt::types::SdJwtConfig;
+//! use serde_json::json;
+//!
+//! // Issuer creates an SD-JWT
+//! let claims = json!({
+//!     "sub": "user123",
+//!     "given_name": "John",
+//!     "family_name": "Doe"
+//! });
+//!
+//! let issued = issue_sd_jwt(
+//!     &issuer_key,
+//!     "https://issuer.example.com",
+//!     claims,
+//!     &["given_name", "family_name"],  // Selectively disclosable claims
+//!     &SdJwtConfig::default(),
+//!     None,
+//!     None,
+//! ).unwrap();
+//!
+//! // Holder creates a presentation
+//! let holder_jwt = HolderSdJwt::parse(&issued.serialized).unwrap();
+//! let presentation = holder_jwt.create_presentation(&["given_name"]).unwrap();
+//!
+//! // Verifier verifies the presentation
+//! let verified = verify_sd_jwt(
+//!     &presentation.serialize(),
+//!     &issuer_public_key,
+//!     "https://issuer.example.com",
+//! ).unwrap();
+//! ```
 
-use base64;
 use constant_time_eq::constant_time_eq;
 use josekit::{
     jwk::alg::rsa::RsaKeyPair,
@@ -20,9 +60,53 @@ use std::str;
 use std::time::SystemTime;
 use thiserror::Error;
 
+// RFC 9901 compliant modules
+pub mod disclosure;
+pub mod holder;
+pub mod issuer;
+pub mod types;
+pub mod verifier;
+
+// Re-export commonly used items
+pub use disclosure::Disclosure;
+pub use holder::HolderSdJwt;
+pub use issuer::{issue_sd_jwt, IssuedSdJwt};
+pub use types::{SdJwt, SdJwtConfig, SdJwtKb};
+pub use verifier::{verify_presentation, verify_sd_jwt};
+
+// Include RFC 9901 compliance tests
+#[cfg(test)]
+mod rfc9901_tests;
+
+/// Errors that can occur during SD-JWT operations
 #[derive(Error, Debug)]
 pub enum SDError {
-    #[error("Combined presentaion is missing data.")]
+    // === RFC 9901 New Errors ===
+    #[error("Invalid SD-JWT format")]
+    InvalidFormat,
+    #[error("Invalid disclosure format")]
+    InvalidDisclosureFormat,
+    #[error("Invalid disclosure: expected {0} elements, got {1}")]
+    InvalidDisclosureLength(usize, usize),
+    #[error("Disclosure not referenced by any digest")]
+    UnreferencedDisclosure,
+    #[error("Duplicate digest value found")]
+    DuplicateDigest,
+    #[error("Reserved claim name used: {0}")]
+    ReservedClaimName(String),
+    #[error("Key binding required but not provided")]
+    KeyBindingRequired,
+    #[error("Invalid sd_hash in Key Binding JWT")]
+    InvalidSdHash,
+    #[error("Key Binding JWT validation failed: {0}")]
+    KeyBindingValidationError(String),
+    #[error("Missing cnf (confirmation) claim")]
+    MissingCnf,
+    #[error("Unsupported hash algorithm: {0}")]
+    UnsupportedHashAlgorithm(String),
+
+    // === Legacy Errors (kept for backward compatibility) ===
+    #[error("Combined presentation is missing data.")]
     MissingData,
     #[error("Missing aud or nonce.")]
     MissingAudNonce,
@@ -34,7 +118,7 @@ pub enum SDError {
     SubJwkMissing,
     #[error("Issuer not matching in the JWT.")]
     IssuerError,
-    #[error("Holdering binding key is not matching in SD-JWT-RELEASE.")]
+    #[error("Holder binding key is not matching in SD-JWT-RELEASE.")]
     BindingKeyError,
     #[error("aud value is not matching.")]
     AudError,
@@ -50,11 +134,11 @@ pub enum SDError {
     ReleasedClaimLengthError,
     #[error("Missing value in an option/JSON datastructure")]
     MissingValueError,
-    #[error("Error in JSON convertion: {0}")]
+    #[error("Error in JSON conversion: {0}")]
     JsonError(String),
     #[error("Base64 encoding/decoding error.")]
     Base64Error,
-    #[error("UTF-8 convertion error.")]
+    #[error("UTF-8 conversion error.")]
     Utf8Error,
 }
 
@@ -70,8 +154,8 @@ impl std::convert::From<serde_json::Error> for SDError {
     }
 }
 
-impl std::convert::From<base64::DecodeError> for SDError {
-    fn from(_err: base64::DecodeError) -> Self {
+impl std::convert::From<base64_url::base64::DecodeError> for SDError {
+    fn from(_err: base64_url::base64::DecodeError) -> Self {
         SDError::Base64Error
     }
 }
@@ -87,7 +171,7 @@ type Result<T> = std::result::Result<T, SDError>;
 /// Returns a random base64 encoded String which can be used
 /// as salt.
 pub fn generate_salt() -> String {
-    let mut rng = ChaCha20Rng::from_entropy();
+    let mut rng = ChaCha20Rng::from_os_rng();
     let mut data = [0u8; 16];
     rng.fill_bytes(&mut data);
     base64_url::encode(&data)
@@ -381,7 +465,7 @@ pub fn verify(
     let input_jwd = parts[..3].join(".");
     // This is the sd-jwt-release
     let input_release_payload = parts[3..].join(".");
-    let (payload, _header) = verify_sd_jwt(&input_jwd, issuer_public_key, issuer_details)?;
+    let (payload, _header) = verify_sd_jwt_legacy(&input_jwd, issuer_public_key, issuer_details)?;
 
     // TODO: JWT header should not be None.
 
@@ -481,7 +565,7 @@ fn verify_sd_jwt_release(
     }
 }
 
-fn verify_sd_jwt(jwt: &str, ipk: Jwk, issuer_details: &str) -> Result<(JwtPayload, JwsHeader)> {
+fn verify_sd_jwt_legacy(jwt: &str, ipk: Jwk, issuer_details: &str) -> Result<(JwtPayload, JwsHeader)> {
     let verifier = RS256.verifier_from_jwk(&ipk)?;
     let (payload, header) = jwt::decode_with_verifier(jwt, &verifier)?;
 
